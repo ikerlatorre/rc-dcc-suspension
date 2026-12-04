@@ -16,6 +16,8 @@
  */
 
 #include <Arduino.h>
+#include <WiFi.h>
+#include <esp_now.h>
 
 // 1. Pines de nuestra instalación
 #define PIN_ESC       18  // Cable BLANCO del ESC LRP (PWM hardware 50 Hz)
@@ -71,6 +73,102 @@ void girarDerecha(uint8_t pwm) {
   analogWrite(PIN_STEER_IN2, pwm);
 }
 
+// ============================================================================
+// ESCLAVO ESP-NOW (ESP-32D) Y ADAPTACIÓN DE DATOS JOYSTICK -> PWM
+// ============================================================================
+#define JOY_CENTRO           2048  // Centro teórico ADC 12 bits (0..4095)
+#define JOY_ZONA_MUERTA      300   // Banda muerta alrededor del centro
+#define ESC_MAX_ADELANTE     1800  // Límite seguro avance (us)
+#define ESC_MAX_ATRAS        1200  // Límite seguro marcha atrás (us)
+#define STEER_MAX_PWM        180   // Límite de PWM (< 200) para proteger motor DC
+#define STEER_MAX_ON_TIME_MS 600   // Timeout continuo en tope mecánico (ms)
+#define ESP_NOW_TIMEOUT_MS   500   // Failsafe: corta si no llegan datos en 500 ms
+
+// Trama ESP-NOW compartida entre Maestro (Joystick) y Esclavo (Coche RC)
+struct __attribute__((packed)) JoystickPacket {
+  int16_t  ejeX;      // Valor analógico eje X (0..4095)
+  int16_t  ejeY;      // Valor analógico eje Y (0..4095)
+  uint8_t  pulsador;  // Estado del pulsador (1 = pulsado, 0 = suelto)
+  uint32_t timestamp; // Marca de tiempo del maestro en milisegundos
+};
+
+JoystickPacket datosJoystick;
+volatile bool     hayDatosNuevos  = false;
+volatile uint32_t ultimoPaqueteMs = 0;
+
+int8_t   dirActual        = 0;     // -1 izquierda, 0 centro, +1 derecha
+uint32_t tiempoInicioGiro = 0;
+
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+void onDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
+  (void)recv_info;
+#else
+void onDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
+  (void)mac_addr;
+#endif
+  if (len == sizeof(JoystickPacket)) {
+    memcpy(&datosJoystick, incomingData, sizeof(JoystickPacket));
+    ultimoPaqueteMs = millis();
+    hayDatosNuevos  = true;
+  }
+}
+
+void aplicarControlJoystick(const struct JoystickPacket &pkt) {
+  // Parada de emergencia si se pulsa el botón del joystick
+  if (pkt.pulsador == 1) {
+    fijarESC(NEUTRO);
+    pararDireccion();
+    dirActual        = 0;
+    tiempoInicioGiro = 0;
+    return;
+  }
+
+  // 1. Tracción (Eje Y -> Pulso PWM 50 Hz para ESC LRP)
+  int16_t y = constrain(pkt.ejeY, (int16_t)0, (int16_t)4095);
+  if (y > (JOY_CENTRO + JOY_ZONA_MUERTA)) {
+    int pulso = map(y, JOY_CENTRO + JOY_ZONA_MUERTA, 4095, 1550, ESC_MAX_ADELANTE);
+    fijarESC(pulso);
+  } else if (y < (JOY_CENTRO - JOY_ZONA_MUERTA)) {
+    int pulso = map(y, JOY_CENTRO - JOY_ZONA_MUERTA, 0, 1450, ESC_MAX_ATRAS);
+    fijarESC(pulso);
+  } else {
+    fijarESC(NEUTRO);
+  }
+
+  // 2. Dirección (Eje X -> L298N con protección contra bloqueo mecánico en topes)
+  int16_t x = constrain(pkt.ejeX, (int16_t)0, (int16_t)4095);
+  int8_t nuevaDir = 0;
+  uint8_t pwmGiro = 0;
+
+  if (x < (JOY_CENTRO - JOY_ZONA_MUERTA)) {
+    nuevaDir = -1;
+    pwmGiro  = (uint8_t)map(x, JOY_CENTRO - JOY_ZONA_MUERTA, 0, 80, STEER_MAX_PWM);
+  } else if (x > (JOY_CENTRO + JOY_ZONA_MUERTA)) {
+    nuevaDir = 1;
+    pwmGiro  = (uint8_t)map(x, JOY_CENTRO + JOY_ZONA_MUERTA, 4095, 80, STEER_MAX_PWM);
+  }
+
+  if (nuevaDir == 0) {
+    pararDireccion();
+    dirActual        = 0;
+    tiempoInicioGiro = 0;
+  } else {
+    if (nuevaDir != dirActual) {
+      dirActual        = nuevaDir;
+      tiempoInicioGiro = millis();
+    }
+
+    if (millis() - tiempoInicioGiro >= STEER_MAX_ON_TIME_MS) {
+      // Corte por timeout para evitar sobrecalentamiento/bloqueo en topes
+      pararDireccion();
+    } else if (nuevaDir < 0) {
+      girarIzquierda(pwmGiro);
+    } else {
+      girarDerecha(pwmGiro);
+    }
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -122,10 +220,36 @@ void setup() {
   delay(1000);
 
   Serial.println("=== PRUEBA TERMINADA (ESC en neutro seguro, direccion parada) ===");
+
+  // Inicialización de WiFi en modo estación y ESP-NOW (Esclavo ESP-32D)
+  WiFi.mode(WIFI_STA);
+  Serial.print("MAC Esclavo (ESP-32D): ");
+  Serial.println(WiFi.macAddress());
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("[ERROR] Fallo al inicializar ESP-NOW en Esclavo");
+  } else {
+    esp_now_register_recv_cb(onDataRecv);
+    Serial.println("[OK] ESP-NOW Esclavo listo esperando ordenes del Joystick.");
+  }
 }
 
 void loop() {
   // Reposo seguro; LEDC sigue enviando 1500 us a 50 Hz al ESC.
   // Pulsa el botón EN/RST del ESP32 para repetir la prueba.
-  delay(1000);
+  // delay(1000); // Comentado para procesar telemetría ESP-NOW en tiempo real sin bloquear
+
+  if (hayDatosNuevos) {
+    hayDatosNuevos = false;
+    JoystickPacket pkt = datosJoystick;
+    aplicarControlJoystick(pkt);
+  }
+
+  // Failsafe por pérdida de señal ESP-NOW
+  if ((ultimoPaqueteMs > 0) && (millis() - ultimoPaqueteMs > ESP_NOW_TIMEOUT_MS)) {
+    fijarESC(NEUTRO);
+    pararDireccion();
+    dirActual        = 0;
+    tiempoInicioGiro = 0;
+  }
 }
