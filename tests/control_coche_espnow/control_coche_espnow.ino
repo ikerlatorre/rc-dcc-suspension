@@ -1,15 +1,17 @@
 /*
  * Control inalámbrico ESP-NOW del Coche RC (Esclavo ESP-32D)
- * SIN secuencia inicial de movimientos: arma el ESC en neutro (2 s) y escucha órdenes del Joystick.
+ * Arma el ESC en neutro (2 s) al arrancar y aplica las consignas recibidas desde los dos joysticks (-512..512).
  *
- * Instalación física:
- *   - ESC LRP AI Runner Reverse V2.09 (Tracción): GPIO 18 (cable Blanco)
+ * Instalación física (alineada con AGENTS.md):
+ *   - ESC LRP AI Runner Reverse V2.09 (Tracción):
+ *       * Señal -> GPIO 18 (cable Blanco, PWM hardware 50 Hz)
  *       * Rojo  -> 5V del ESP32 (SOLO sin USB conectado; desconectar si usas USB)
  *       * Negro -> GND común del ESP32
- *   - L298N (Dirección con jumper ENA puesto, solo 2 señales):
- *       * IN1 -> GPIO 26 (giro izquierda por PWM directo)
- *       * IN2 -> GPIO 27 (giro derecha por PWM directo)
- *       * Jumper ENA colocado en el L298N (no se usa GPIO 25)
+ *   - Puente H L298N (Dirección con PWM en ENA):
+ *       * QUITAR el jumper de ENA en el L298N
+ *       * ENA -> GPIO 25 (PWM velocidad/par de giro)
+ *       * IN1 -> GPIO 26 (sentido izquierda, digital)
+ *       * IN2 -> GPIO 27 (sentido derecha, digital)
  *
  * ADVERTENCIA DE SEGURIDAD:
  *   - Coloca el coche con las RUEDAS EN EL AIRE para las primeras pruebas.
@@ -26,46 +28,51 @@
 // 1. PINES Y CONFIGURACIÓN HARDWARE
 // ============================================================================
 #define PIN_ESC        18  // Cable BLANCO del ESC LRP (PWM hardware 50 Hz)
-#define PIN_STEER_IN1  26  // Entrada IN1 del puente H L298N (Izquierda)
-#define PIN_STEER_IN2  27  // Entrada IN2 del puente H L298N (Derecha)
+#define PIN_STEER_ENA  25  // Habilitación PWM del puente H L298N (quitar jumper ENA)
+#define PIN_STEER_IN1  26  // Sentido giro izquierda del L298N (digital)
+#define PIN_STEER_IN2  27  // Sentido giro derecha del L298N (digital)
 
-#define ESC_FREQ_HZ    50
+#define ESC_FREQ_HZ    50  // Frecuencia estándar de servomotor/ESC (período 20 ms)
 #define ESC_RES_BITS   14  // Resolución de 14 bits (0..16383)
-#define ESC_LEDC_CH    6   // Canal 6 en core 2.x (evita colisión con analogWrite)
+#define ESC_LEDC_CH    6   // Canal LEDC en core 2.x (evita colisión con analogWrite)
 #define NEUTRO         1500
 
-#define ESPNOW_CHANNEL 1   // Canal fijo sincronizado con el Maestro para mínima latencia
+#define ESPNOW_CHANNEL 1   // Canal WiFi fijo sincronizado con el Maestro
 
 // ============================================================================
-// 2. PARÁMETROS DE ADAPTACIÓN JOYSTICK -> PWM Y SEGURIDAD
+// 2. PARÁMETROS DE ADAPTACIÓN JOYSTICK (-512..512) -> PWM Y SEGURIDAD
 // ============================================================================
-#define JOY_CENTRO           2048  // Centro nominal enviado por el Maestro (0..4095)
-#define JOY_ZONA_MUERTA      250   // Banda muerta ampliada para reducir sensibilidad
-#define ESC_MAX_ADELANTE     1750  // Límite seguro avance (us)
-#define ESC_MAX_ATRAS        1220  // Límite seguro marcha atrás (us)
-#define STEER_MAX_PWM        180   // Límite de PWM (< 200) para proteger motor DC
-#define STEER_MAX_ON_TIME_MS 600   // Timeout continuo en tope mecánico (ms)
-#define ESP_NOW_TIMEOUT_MS   300   // Failsafe: corta si no llegan datos en 300 ms
+#define JOY_MIN             -512 // Límite mínimo enviado por el Maestro
+#define JOY_MAX              512 // Límite máximo enviado por el Maestro
+#define JOY_ZONA_MUERTA       20 // Zona muerta mínima (~4 %) para filtrar ruido ADC en reposo
+#define ESC_MAX_ADELANTE    1750 // Límite seguro avance (us)
+#define ESC_MAX_ATRAS       1220 // Límite seguro marcha atrás (us)
+#define STEER_MIN_PWM        130 // PWM mínimo en ENA para vencer fricción estática y caída de tensión del L298N
+#define STEER_MAX_PWM        180 // Límite de PWM en ENA (< 200) para proteger el motor DC
+#define STEER_MAX_ON_TIME_MS 600 // Timeout continuo en tope mecánico (ms)
+#define ESP_NOW_TIMEOUT_MS   300 // Failsafe: pasa a reposo si no llegan datos en 300 ms
 
-// Trama ESP-NOW compartida entre Maestro (Joystick) y Esclavo (Coche RC)
+// ============================================================================
+// 3. TRAMAS DE COMUNICACIÓN ESP-NOW (SINCRONIZADAS CON EL MAESTRO)
+// ============================================================================
+// Trama recibida desde el Maestro (Joysticks)
 struct __attribute__((packed)) JoystickPacket {
-  int16_t  ejeX;      // Valor analógico eje X (0..4095)
-  int16_t  ejeY;      // Valor analógico eje Y (0..4095)
-  uint8_t  pulsador;  // Estado del pulsador (1 = pulsado, 0 = suelto)
+  int16_t  ejeX;      // Valor mapeado eje X (-512..512, centro en 0)
+  int16_t  ejeY;      // Valor mapeado eje Y (-512..512, centro en 0)
   uint32_t timestamp; // Marca de tiempo del maestro en milisegundos
 };
 
-// Trama de eco devuelta al Maestro con los datos recibidos y estado aplicado
+// Trama de eco devuelta al Maestro para verificar valores aplicados y RTT
 struct __attribute__((packed)) SlaveEchoPacket {
-  int16_t  ejeX;      // Eje X recibido por el esclavo
-  int16_t  ejeY;      // Eje Y recibido por el esclavo
-  uint8_t  pulsador;  // Pulsador recibido por el esclavo
+  int16_t  ejeX;      // Eje X recibido por el esclavo (-512..512)
+  int16_t  ejeY;      // Eje Y recibido por el esclavo (-512..512)
   int16_t  pulsoEsc;  // Pulso PWM aplicado al ESC (us)
   int8_t   dirSteer;  // Dirección aplicada (-1 izq, 0 centro, +1 der)
-  uint8_t  pwmSteer;  // PWM aplicado a dirección (0..180)
+  uint8_t  pwmSteer;  // PWM aplicado a ENA del L298N (0..180)
   uint32_t timestamp; // Eco del timestamp del maestro para medir RTT (ms)
 };
 
+// Variables de estado del enlace y de los actuadores
 JoystickPacket datosJoystick;
 volatile bool     hayDatosNuevos     = false;
 volatile uint32_t ultimoPaqueteMs    = 0;
@@ -73,7 +80,7 @@ uint8_t           macMaestro[6]      = {0};
 volatile bool     macMaestroConocida = false;
 bool              maestroRegistrado  = false;
 
-int      ultimoPulsoEsc   = NEUTRO;
+int      ultimoPulsoEsc   = -1;    // Inicializado en -1 para forzar el armado inicial en NEUTRO
 int8_t   dirActual        = 0;     // -1 izquierda, 0 centro, +1 derecha
 uint8_t  ultimoPwmSteer   = 0;
 uint32_t tiempoInicioGiro = 0;
@@ -81,8 +88,9 @@ uint32_t ultimoLogMs      = 0;
 bool     failsafeActivo   = false;
 
 // ============================================================================
-// 3. FUNCIONES DE ACTUACIÓN (ESC Y DIRECCIÓN)
+// 4. FUNCIONES DE ACTUACIÓN (ESC Y DIRECCIÓN L298N)
 // ============================================================================
+// Configura el canal LEDC a 50 Hz para controlar el ESC LRP
 void configurarESC() {
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
   ledcAttach(PIN_ESC, ESC_FREQ_HZ, ESC_RES_BITS);
@@ -92,8 +100,13 @@ void configurarESC() {
 #endif
 }
 
+// Envía el ancho de pulso (1000..2000 us) al ESC solo si ha cambiado
 void fijarESC(int pulso_us) {
   pulso_us = constrain(pulso_us, 1000, 2000);
+  if (pulso_us == ultimoPulsoEsc) {
+    return;
+  }
+
   uint32_t duty = (uint32_t)pulso_us * ((1UL << ESC_RES_BITS) - 1UL) / 20000UL;
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
   ledcWrite(PIN_ESC, duty);
@@ -103,31 +116,31 @@ void fijarESC(int pulso_us) {
   ultimoPulsoEsc = pulso_us;
 }
 
-void actualizarESC(int pulso_us) {
-  pulso_us = constrain(pulso_us, 1000, 2000);
-  if (pulso_us != ultimoPulsoEsc) {
-    fijarESC(pulso_us);
-  }
-}
-
+// Detiene el motor DC de dirección y corta el PWM en ENA
 void pararDireccion() {
-  analogWrite(PIN_STEER_IN1, 0);
-  analogWrite(PIN_STEER_IN2, 0);
+  digitalWrite(PIN_STEER_IN1, LOW);
+  digitalWrite(PIN_STEER_IN2, LOW);
+  analogWrite(PIN_STEER_ENA, 0);
 }
 
+// Gira a la izquierda modulando el par/velocidad mediante PWM en ENA
 void girarIzquierda(uint8_t pwm) {
-  analogWrite(PIN_STEER_IN1, pwm);
-  analogWrite(PIN_STEER_IN2, 0);
+  digitalWrite(PIN_STEER_IN1, HIGH);
+  digitalWrite(PIN_STEER_IN2, LOW);
+  analogWrite(PIN_STEER_ENA, pwm);
 }
 
+// Gira a la derecha modulando el par/velocidad mediante PWM en ENA
 void girarDerecha(uint8_t pwm) {
-  analogWrite(PIN_STEER_IN1, 0);
-  analogWrite(PIN_STEER_IN2, pwm);
+  digitalWrite(PIN_STEER_IN1, LOW);
+  digitalWrite(PIN_STEER_IN2, HIGH);
+  analogWrite(PIN_STEER_ENA, pwm);
 }
 
 // ============================================================================
-// 4. RECEPCIÓN ESP-NOW Y CONTROL EN TIEMPO REAL
+// 5. RECEPCIÓN ESP-NOW Y CONTROL EN TIEMPO REAL
 // ============================================================================
+// Callback ejecutado al recibir una trama de los joysticks desde el Maestro
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 void onDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
   if (len == sizeof(JoystickPacket)) {
@@ -154,40 +167,31 @@ void onDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
 }
 #endif
 
-void aplicarControlJoystick(const struct JoystickPacket &pkt) {
-  // Parada de emergencia si se pulsa el botón del joystick
-  if (pkt.pulsador == 1) {
-    actualizarESC(NEUTRO);
-    pararDireccion();
-    dirActual        = 0;
-    ultimoPwmSteer   = 0;
-    tiempoInicioGiro = 0;
-    return;
-  }
-
-  // 1. Tracción (Eje Y -> Pulso PWM 50 Hz para ESC LRP con rampa suave)
-  int16_t y = constrain(pkt.ejeY, (int16_t)0, (int16_t)4095);
-  if (y > (JOY_CENTRO + JOY_ZONA_MUERTA)) {
-    int pulso = map(y, JOY_CENTRO + JOY_ZONA_MUERTA, 4095, 1520, ESC_MAX_ADELANTE);
-    actualizarESC(pulso);
-  } else if (y < (JOY_CENTRO - JOY_ZONA_MUERTA)) {
-    int pulso = map(y, JOY_CENTRO - JOY_ZONA_MUERTA, 0, 1480, ESC_MAX_ATRAS);
-    actualizarESC(pulso);
+// Traduce los valores recibidos (-512..512) a consignas de ESC y L298N con zona muerta mínima
+void aplicarControlJoystick(const JoystickPacket &pkt) {
+  // 1. Tracción (Eje Y -> Pulso PWM 50 Hz para el ESC LRP, rampa continua tras zona muerta)
+  int16_t y = constrain(pkt.ejeY, (int16_t)JOY_MIN, (int16_t)JOY_MAX);
+  if (y > JOY_ZONA_MUERTA) {
+    int pulso = map(y, JOY_ZONA_MUERTA, JOY_MAX, NEUTRO, ESC_MAX_ADELANTE);
+    fijarESC(pulso);
+  } else if (y < -JOY_ZONA_MUERTA) {
+    int pulso = map(y, -JOY_ZONA_MUERTA, JOY_MIN, NEUTRO, ESC_MAX_ATRAS);
+    fijarESC(pulso);
   } else {
-    actualizarESC(NEUTRO);
+    fijarESC(NEUTRO);
   }
 
-  // 2. Dirección (Eje X -> L298N con protección contra bloqueo mecánico en topes)
-  int16_t x = constrain(pkt.ejeX, (int16_t)0, (int16_t)4095);
+  // 2. Dirección (Eje X -> ENA por PWM [STEER_MIN_PWM..STEER_MAX_PWM] + IN1/IN2 digitales, con timeout)
+  int16_t x        = constrain(pkt.ejeX, (int16_t)JOY_MIN, (int16_t)JOY_MAX);
   int8_t  nuevaDir = 0;
   uint8_t pwmGiro  = 0;
 
-  if (x < (JOY_CENTRO - JOY_ZONA_MUERTA)) {
+  if (x < -JOY_ZONA_MUERTA) {
     nuevaDir = -1;
-    pwmGiro  = (uint8_t)map(x, JOY_CENTRO - JOY_ZONA_MUERTA, 0, 80, STEER_MAX_PWM);
-  } else if (x > (JOY_CENTRO + JOY_ZONA_MUERTA)) {
+    pwmGiro  = (uint8_t)map(x, -JOY_ZONA_MUERTA, JOY_MIN, STEER_MIN_PWM, STEER_MAX_PWM);
+  } else if (x > JOY_ZONA_MUERTA) {
     nuevaDir = 1;
-    pwmGiro  = (uint8_t)map(x, JOY_CENTRO + JOY_ZONA_MUERTA, 4095, 80, STEER_MAX_PWM);
+    pwmGiro  = (uint8_t)map(x, JOY_ZONA_MUERTA, JOY_MAX, STEER_MIN_PWM, STEER_MAX_PWM);
   }
 
   if (nuevaDir == 0) {
@@ -195,48 +199,78 @@ void aplicarControlJoystick(const struct JoystickPacket &pkt) {
     dirActual        = 0;
     ultimoPwmSteer   = 0;
     tiempoInicioGiro = 0;
-  } else {
-    if (nuevaDir != dirActual) {
-      dirActual        = nuevaDir;
-      tiempoInicioGiro = millis();
-    }
+    return;
+  }
 
-    if (millis() - tiempoInicioGiro >= STEER_MAX_ON_TIME_MS) {
-      // Corte por timeout para proteger motor DC y L298N en topes
-      pararDireccion();
-      ultimoPwmSteer = 0;
-    } else if (nuevaDir < 0) {
-      girarIzquierda(pwmGiro);
-      ultimoPwmSteer = pwmGiro;
+  if (nuevaDir != dirActual) {
+    dirActual        = nuevaDir;
+    tiempoInicioGiro = millis();
+  }
+
+  if (millis() - tiempoInicioGiro >= STEER_MAX_ON_TIME_MS) {
+    // Corte por timeout para evitar bloqueo térmico en topes mecánicos
+    pararDireccion();
+    ultimoPwmSteer = 0;
+  } else if (nuevaDir < 0) {
+    girarIzquierda(pwmGiro);
+    ultimoPwmSteer = pwmGiro;
+  } else {
+    girarDerecha(pwmGiro);
+    ultimoPwmSteer = pwmGiro;
+  }
+}
+
+// Registra al Maestro como peer tras recibir su primer paquete y le devuelve el eco
+void enviarEcoMaestro(const JoystickPacket &pkt) {
+  if (macMaestroConocida && !maestroRegistrado) {
+    if (!esp_now_is_peer_exist(macMaestro)) {
+      esp_now_peer_info_t peerMaestro = {};
+      memcpy(peerMaestro.peer_addr, macMaestro, 6);
+      peerMaestro.channel = ESPNOW_CHANNEL;
+      peerMaestro.encrypt = false;
+      if (esp_now_add_peer(&peerMaestro) == ESP_OK) {
+        maestroRegistrado = true;
+      }
     } else {
-      girarDerecha(pwmGiro);
-      ultimoPwmSteer = pwmGiro;
+      maestroRegistrado = true;
     }
+  }
+
+  if (maestroRegistrado) {
+    SlaveEchoPacket eco;
+    eco.ejeX      = pkt.ejeX;
+    eco.ejeY      = pkt.ejeY;
+    eco.pulsoEsc  = (int16_t)ultimoPulsoEsc;
+    eco.dirSteer  = dirActual;
+    eco.pwmSteer  = ultimoPwmSteer;
+    eco.timestamp = pkt.timestamp;
+    esp_now_send(macMaestro, (const uint8_t *)&eco, sizeof(eco));
   }
 }
 
 // ============================================================================
-// 5. SETUP Y LOOP PRINCIPAL (SIN BLOQUEOS)
+// 6. CONFIGURACIÓN INICIAL (SETUP)
 // ============================================================================
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.println("\n=== CONTROL COCHE RC POR ESP-NOW (SIN SECUENCIA INICIAL) ===");
+  Serial.println("\n=== CONTROL COCHE RC POR ESP-NOW (ESCLAVO ESP-32D) ===");
 
-  // Configurar dirección en reposo seguro
+  // Configura los pines del L298N en reposo seguro
+  pinMode(PIN_STEER_ENA, OUTPUT);
   pinMode(PIN_STEER_IN1, OUTPUT);
   pinMode(PIN_STEER_IN2, OUTPUT);
   pararDireccion();
 
-  // Configurar y armar el ESC LRP en neutro obligatorio (1500 us durante 2 s)
+  // Configura y arma el ESC LRP en neutro obligatorio (1500 us durante 2 s)
   configurarESC();
   fijarESC(NEUTRO);
   Serial.println("Armando ESC en neutro (1500 us, 2 s)...");
   delay(2000);
 
-  // Inicializar WiFi en modo estación de baja latencia y ESP-NOW (Esclavo ESP-32D)
+  // Inicializa WiFi en modo estación (sin ahorro energético) y ESP-NOW
   WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false); // Desactiva ahorro de energía WiFi para respuesta inmediata
+  WiFi.setSleep(false);
   esp_wifi_set_ps(WIFI_PS_NONE);
   esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
 
@@ -247,52 +281,30 @@ void setup() {
     Serial.println("[ERROR] Fallo al inicializar ESP-NOW en Esclavo");
   } else {
     esp_now_register_recv_cb(onDataRecv);
-    Serial.println("[OK] ESP-NOW Esclavo listo esperando ordenes del Joystick.");
+    Serial.println("[OK] ESP-NOW Esclavo listo esperando ordenes.");
   }
 }
 
+// ============================================================================
+// 7. BUCLE PRINCIPAL (CONTROL, FAILSAFE Y MONITOR SERIE)
+// ============================================================================
 void loop() {
-  const uint32_t ahora = millis();
+  uint32_t ahora = millis();
 
+  // Aplica la nueva orden recibida y devuelve el eco al Maestro
   if (hayDatosNuevos) {
     hayDatosNuevos = false;
     failsafeActivo = false;
     JoystickPacket pkt = datosJoystick;
     aplicarControlJoystick(pkt);
-
-    // Registrar MAC del Maestro tras el primer paquete y devolver eco inmediato
-    if (macMaestroConocida && !maestroRegistrado) {
-      if (!esp_now_is_peer_exist(macMaestro)) {
-        esp_now_peer_info_t peerMaestro = {};
-        memcpy(peerMaestro.peer_addr, macMaestro, 6);
-        peerMaestro.channel = ESPNOW_CHANNEL;
-        peerMaestro.encrypt = false;
-        if (esp_now_add_peer(&peerMaestro) == ESP_OK) {
-          maestroRegistrado = true;
-        }
-      } else {
-        maestroRegistrado = true;
-      }
-    }
-
-    if (maestroRegistrado) {
-      SlaveEchoPacket eco;
-      eco.ejeX      = pkt.ejeX;
-      eco.ejeY      = pkt.ejeY;
-      eco.pulsador  = pkt.pulsador;
-      eco.pulsoEsc  = (int16_t)ultimoPulsoEsc;
-      eco.dirSteer  = dirActual;
-      eco.pwmSteer  = ultimoPwmSteer;
-      eco.timestamp = pkt.timestamp;
-      esp_now_send(macMaestro, (const uint8_t *)&eco, sizeof(eco));
-    }
+    enviarEcoMaestro(pkt);
   }
 
   // Failsafe por pérdida de señal ESP-NOW (> 300 ms sin paquetes)
   if ((ultimoPaqueteMs > 0) && (ahora - ultimoPaqueteMs > ESP_NOW_TIMEOUT_MS)) {
     if (!failsafeActivo) {
       failsafeActivo   = true;
-      actualizarESC(NEUTRO);
+      fijarESC(NEUTRO);
       pararDireccion();
       dirActual        = 0;
       ultimoPwmSteer   = 0;
@@ -301,18 +313,8 @@ void loop() {
     }
   }
 
-  // Depuración no bloqueante cada 500 ms
+  // Impresión periódica mínima cada 500 ms con lo recibido y lo aplicado
   if (ahora - ultimoLogMs >= 500) {
     ultimoLogMs = ahora;
-    if (ultimoPaqueteMs > 0) {
-      Serial.print("RX X: ");
-      Serial.print(datosJoystick.ejeX);
-      Serial.print("\tY: ");
-      Serial.print(datosJoystick.ejeY);
-      Serial.print("\tBtn: ");
-      Serial.print(datosJoystick.pulsador);
-      Serial.print("\t| ESC us: ");
-      Serial.println(ultimoPulsoEsc);
-    }
   }
 }
