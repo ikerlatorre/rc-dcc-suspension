@@ -57,25 +57,46 @@ volatile uint32_t ultimoRttMs         = 0;
 
 uint32_t ultimoEnvioMs = 0;
 uint32_t ultimoLogMs   = 0;
+portMUX_TYPE muxEco    = portMUX_INITIALIZER_UNLOCKED;
 
 // ============================================================================
-// 3. CALIBRACIÓN Y MAPEO DE EJES (-512 A 512, CENTRO EN 0)
+// 3. CALIBRACIÓN, FILTRADO Y MAPEO DE EJES (-512 A 512, CENTRO EN 0)
 // ============================================================================
+#define ZONA_MUERTA_JOY 220 // Banda muerta en cuentas ADC (~10 %) para evitar vibración/bloqueo en reposo
 int centroX = 2048;         // Centro calibrado del Joystick 1 (Eje X)
 int centroY = 2048;         // Centro calibrado del Joystick 2 (Eje Y)
 
-// Centra un eje en 0 sin zona muerta y mapea directamente al rango [-512, 512]
-int centrarEje(int valor, int centro) {
-  if (valor == centro) {
-    return 0;
+// Lee 5 muestras rápidas y devuelve la mediana para eliminar picos espurios del ADC sin latencia
+int leerMedianaADC(int pin) {
+  int muestras[5];
+  for (int i = 0; i < 5; i++) {
+    muestras[i] = analogRead(pin);
+    delayMicroseconds(30);
   }
-  if (valor > centro) {
-    return constrain(map(valor, centro, 4095, 0, 512), 0, 512);
+  for (int i = 0; i < 4; i++) {
+    for (int j = i + 1; j < 5; j++) {
+      if (muestras[j] < muestras[i]) {
+        int tmp = muestras[i];
+        muestras[i] = muestras[j];
+        muestras[j] = tmp;
+      }
+    }
   }
-  return constrain(map(valor, 0, centro, -512, 0), -512, 0);
+  return muestras[2];
 }
 
-// Promedia 20 lecturas en reposo al arrancar para fijar el punto neutro real de ambos joysticks
+// Centra un eje en 0 aplicando zona muerta y mapea al rango [-512, 512]
+int centrarEje(int valor, int centro) {
+  if (abs(valor - centro) <= ZONA_MUERTA_JOY) {
+    return 0;
+  }
+  if (valor > centro + ZONA_MUERTA_JOY) {
+    return constrain(map(valor, centro + ZONA_MUERTA_JOY, 4095, 0, 512), 0, 512);
+  }
+  return constrain(map(valor, 0, centro - ZONA_MUERTA_JOY, -512, 0), -512, 0);
+}
+
+// Promedia 20 lecturas filtradas en reposo al arrancar para fijar el punto neutro real de ambos joysticks
 void calibrarCentroJoystick() {
   Serial.println("[CALIBRACION] No toques los joysticks...");
   long sumaX = 0;
@@ -84,8 +105,8 @@ void calibrarCentroJoystick() {
   int validasY = 0;
 
   for (int i = 0; i < 20; i++) {
-    int lx = analogRead(xPin);
-    int ly = analogRead(yPin);
+    int lx = leerMedianaADC(xPin);
+    int ly = leerMedianaADC(yPin);
     if (lx > 50 && lx < 4045) {
       sumaX += lx;
       validasX++;
@@ -136,6 +157,7 @@ void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 void onDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
   if (len == sizeof(SlaveEchoPacket)) {
+    portENTER_CRITICAL_ISR(&muxEco);
     memcpy(&ecoEsclavo, incomingData, sizeof(SlaveEchoPacket));
     if (!esclavoUnicastListo && recv_info != nullptr) {
       memcpy(macEsclavoReal, recv_info->src_addr, 6);
@@ -143,11 +165,13 @@ void onDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingDat
     }
     ultimoRttMs = millis() - ecoEsclavo.timestamp;
     hayEcoNuevo = true;
+    portEXIT_CRITICAL_ISR(&muxEco);
   }
 }
 #else
 void onDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
   if (len == sizeof(SlaveEchoPacket)) {
+    portENTER_CRITICAL_ISR(&muxEco);
     memcpy(&ecoEsclavo, incomingData, sizeof(SlaveEchoPacket));
     if (!esclavoUnicastListo && mac_addr != nullptr) {
       memcpy(macEsclavoReal, mac_addr, 6);
@@ -155,6 +179,7 @@ void onDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
     }
     ultimoRttMs = millis() - ecoEsclavo.timestamp;
     hayEcoNuevo = true;
+    portEXIT_CRITICAL_ISR(&muxEco);
   }
 }
 #endif
@@ -221,12 +246,12 @@ void loop() {
     }
   }
 
-  // Lectura instantánea (sin mediana) y envío continuo ESP-NOW cada 10 ms (100 Hz), haya o no eco del Esclavo
+  // Lectura filtrada por mediana rápida y envío continuo ESP-NOW cada 10 ms (100 Hz)
   if (ahora - ultimoEnvioMs >= 10) {
     ultimoEnvioMs = ahora;
 
-    valEjeX = analogRead(xPin); // Lectura instantánea del eje X (0..4095)
-    valEjeY = analogRead(yPin); // Lectura instantánea del eje Y (0..4095)
+    valEjeX = leerMedianaADC(xPin); // Lectura filtrada eje X (GPIO 35 -> Dirección)
+    valEjeY = leerMedianaADC(yPin); // Lectura filtrada eje Y (GPIO 34 -> Motor)
 
     datosSalida.ejeX      = (int16_t)centrarEje(valEjeX, centroX);
     datosSalida.ejeY      = (int16_t)centrarEje(valEjeY, centroY);
@@ -236,26 +261,41 @@ void loop() {
     esp_now_send(destino, (const uint8_t *)&datosSalida, sizeof(datosSalida));
   }
 
-  // Impresión periódica mínima por Monitor Serie cada 200 ms (consigna enviada y eco)
+  // Impresión periódica por Monitor Serie cada 200 ms (crudos, enviados y eco completo del esclavo)
   if (ahora - ultimoLogMs >= 200) {
     ultimoLogMs = ahora;
-    Serial.print("TX X:");
+    Serial.print("RAW X(35):");
+    Serial.print(valEjeX);
+    Serial.print(" Y(34):");
+    Serial.print(valEjeY);
+    Serial.print(" | TX X:");
     Serial.print(datosSalida.ejeX); // Valor enviado (-512..512)
     Serial.print(" Y:");
     Serial.print(datosSalida.ejeY); // Valor enviado (-512..512)
 
     if (ecoRecibidoAlgunaVez) {
-      Serial.print("\t| ECO ESC:");
-      Serial.print(ecoEsclavo.pulsoEsc);
+      SlaveEchoPacket ecoCopia;
+      uint32_t rttCopia;
+      portENTER_CRITICAL(&muxEco);
+      ecoCopia = ecoEsclavo;
+      rttCopia = ultimoRttMs;
+      portEXIT_CRITICAL(&muxEco);
+
+      Serial.print(" | ECO RX X:");
+      Serial.print(ecoCopia.ejeX);
+      Serial.print(" Y:");
+      Serial.print(ecoCopia.ejeY);
+      Serial.print(" ESC:");
+      Serial.print(ecoCopia.pulsoEsc);
       Serial.print("us Dir:");
-      Serial.print(ecoEsclavo.dirSteer);
+      Serial.print(ecoCopia.dirSteer);
       Serial.print("(");
-      Serial.print(ecoEsclavo.pwmSteer);
+      Serial.print(ecoCopia.pwmSteer);
       Serial.print(") RTT:");
-      Serial.print(ultimoRttMs);
+      Serial.print(rttCopia);
       Serial.println("ms");
     } else {
-      Serial.println("\t| ECO: --");
+      Serial.println(" | ECO: --");
     }
   }
 }

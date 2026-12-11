@@ -44,8 +44,10 @@
 // ============================================================================
 #define JOY_MIN             -512 // Límite mínimo enviado por el Maestro
 #define JOY_MAX              512 // Límite máximo enviado por el Maestro
-#define JOY_ZONA_MUERTA       20 // Zona muerta mínima (~4 %) para filtrar ruido ADC en reposo
+#define JOY_ZONA_MUERTA       60 // Banda muerta (~12 %) para asegurar neutro estable sin zumbido
+#define ESC_MIN_ADELANTE    1545 // Pulso mínimo útil de avance (evita zumbido de bloqueo cerca de 1500 us)
 #define ESC_MAX_ADELANTE    1750 // Límite seguro avance (us)
+#define ESC_MIN_ATRAS       1440 // Pulso inicial útil de freno/reversa
 #define ESC_MAX_ATRAS       1220 // Límite seguro marcha atrás (us)
 #define STEER_MIN_PWM        130 // PWM mínimo en ENA para vencer fricción estática y caída de tensión del L298N
 #define STEER_MAX_PWM        180 // Límite de PWM en ENA (< 200) para proteger el motor DC
@@ -79,6 +81,7 @@ volatile uint32_t ultimoPaqueteMs    = 0;
 uint8_t           macMaestro[6]      = {0};
 volatile bool     macMaestroConocida = false;
 bool              maestroRegistrado  = false;
+portMUX_TYPE      muxRx              = portMUX_INITIALIZER_UNLOCKED;
 
 int      ultimoPulsoEsc   = -1;    // Inicializado en -1 para forzar el armado inicial en NEUTRO
 int8_t   dirActual        = 0;     // -1 izquierda, 0 centro, +1 derecha
@@ -144,6 +147,7 @@ void girarDerecha(uint8_t pwm) {
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 void onDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
   if (len == sizeof(JoystickPacket)) {
+    portENTER_CRITICAL_ISR(&muxRx);
     memcpy(&datosJoystick, incomingData, sizeof(JoystickPacket));
     if (!macMaestroConocida && recv_info != nullptr) {
       memcpy(macMaestro, recv_info->src_addr, 6);
@@ -151,11 +155,13 @@ void onDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingDat
     }
     ultimoPaqueteMs = millis();
     hayDatosNuevos  = true;
+    portEXIT_CRITICAL_ISR(&muxRx);
   }
 }
 #else
 void onDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
   if (len == sizeof(JoystickPacket)) {
+    portENTER_CRITICAL_ISR(&muxRx);
     memcpy(&datosJoystick, incomingData, sizeof(JoystickPacket));
     if (!macMaestroConocida && mac_addr != nullptr) {
       memcpy(macMaestro, mac_addr, 6);
@@ -163,19 +169,20 @@ void onDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
     }
     ultimoPaqueteMs = millis();
     hayDatosNuevos  = true;
+    portEXIT_CRITICAL_ISR(&muxRx);
   }
 }
 #endif
 
-// Traduce los valores recibidos (-512..512) a consignas de ESC y L298N con zona muerta mínima
-void aplicarControlJoystick(const JoystickPacket &pkt) {
-  // 1. Tracción (Eje Y -> Pulso PWM 50 Hz para el ESC LRP, rampa continua tras zona muerta)
+// Traduce los valores recibidos (-512..512) a consignas de ESC y L298N con zona muerta segura
+void aplicarControlJoystick(const struct JoystickPacket &pkt) {
+  // 1. Tracción (Eje Y -> Pulso PWM 50 Hz para el ESC LRP, saltando la zona de zumbido cerca de 1500 us)
   int16_t y = constrain(pkt.ejeY, (int16_t)JOY_MIN, (int16_t)JOY_MAX);
   if (y > JOY_ZONA_MUERTA) {
-    int pulso = map(y, JOY_ZONA_MUERTA, JOY_MAX, NEUTRO, ESC_MAX_ADELANTE);
+    int pulso = map(y, JOY_ZONA_MUERTA, JOY_MAX, ESC_MIN_ADELANTE, ESC_MAX_ADELANTE);
     fijarESC(pulso);
   } else if (y < -JOY_ZONA_MUERTA) {
-    int pulso = map(y, -JOY_ZONA_MUERTA, JOY_MIN, NEUTRO, ESC_MAX_ATRAS);
+    int pulso = map(y, -JOY_ZONA_MUERTA, JOY_MIN, ESC_MIN_ATRAS, ESC_MAX_ATRAS);
     fijarESC(pulso);
   } else {
     fijarESC(NEUTRO);
@@ -221,7 +228,7 @@ void aplicarControlJoystick(const JoystickPacket &pkt) {
 }
 
 // Registra al Maestro como peer tras recibir su primer paquete y le devuelve el eco
-void enviarEcoMaestro(const JoystickPacket &pkt) {
+void enviarEcoMaestro(const struct JoystickPacket &pkt) {
   if (macMaestroConocida && !maestroRegistrado) {
     if (!esp_now_is_peer_exist(macMaestro)) {
       esp_now_peer_info_t peerMaestro = {};
@@ -293,9 +300,13 @@ void loop() {
 
   // Aplica la nueva orden recibida y devuelve el eco al Maestro
   if (hayDatosNuevos) {
+    JoystickPacket pkt;
+    portENTER_CRITICAL(&muxRx);
     hayDatosNuevos = false;
+    pkt = datosJoystick;
+    portEXIT_CRITICAL(&muxRx);
+
     failsafeActivo = false;
-    JoystickPacket pkt = datosJoystick;
     aplicarControlJoystick(pkt);
     enviarEcoMaestro(pkt);
   }
@@ -316,5 +327,23 @@ void loop() {
   // Impresión periódica mínima cada 500 ms con lo recibido y lo aplicado
   if (ahora - ultimoLogMs >= 500) {
     ultimoLogMs = ahora;
+    if (ultimoPaqueteMs > 0) {
+      JoystickPacket pktLog;
+      portENTER_CRITICAL(&muxRx);
+      pktLog = datosJoystick;
+      portEXIT_CRITICAL(&muxRx);
+
+      Serial.print("RX X:");
+      Serial.print(pktLog.ejeX);
+      Serial.print(" Y:");
+      Serial.print(pktLog.ejeY);
+      Serial.print(" | ESC:");
+      Serial.print(ultimoPulsoEsc);
+      Serial.print("us Dir:");
+      Serial.print(dirActual);
+      Serial.print("(");
+      Serial.print(ultimoPwmSteer);
+      Serial.println(")");
+    }
   }
 }
