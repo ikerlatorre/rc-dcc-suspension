@@ -1,11 +1,10 @@
 /*
  * Prácticas de Arduino. Departamento de Ingeniería Eléctrica. Escuela de Ingeniería de Vitoria-Gasteiz.
  * Programa Maestro ESP-NOW (ESP-WROOM-32) que lee dos joysticks analógicos independientes:
- *   - Columna 1 (Dirección / Steering): Joystick 1 en GPIO 35 (ADC1_CH7)
- *   - Columna 2 (Tracción / Powertrain): Joystick 2 en GPIO 34 (ADC1_CH6)
- * Ambos canales se leen, validan y empaquetan en dos columnas separadas con ID propio,
- * cabecera mágica, número de secuencia y checksum XOR, enviando valores en -512..512 (centro 0).
- * También recibe tramas de eco validadas del Esclavo (Coche RC) para monitorización y medida de RTT.
+ *   - Joystick 1 (GPIO 35, ADC1): Eje X (dirección)
+ *   - Joystick 2 (GPIO 34, ADC1): Eje Y (acelerador / freno)
+ * Los valores calibrados y centrados en 0 se envían instantáneamente en el rango -512..512.
+ * También recibe tramas de eco del Esclavo (Coche RC) para monitorización y medida de latencia (RTT).
  */
 
 #include <WiFi.h>
@@ -17,66 +16,34 @@
 // ============================================================================
 #define ESPNOW_CHANNEL 1  // Canal WiFi fijo sincronizado con el Esclavo
 
-int xPin = 35;            // Columna 1 (Dirección): ADC1_CH7 (GPIO 35)
-int yPin = 34;            // Columna 2 (Tracción):  ADC1_CH6 (GPIO 34)
+int xPin = 35;            // Joystick 1: Entrada analógica ADC1_CH7 (GPIO 35) para el eje X (Dirección)
+int yPin = 34;            // Joystick 2: Entrada analógica ADC1_CH6 (GPIO 34) para el eje Y (Tracción)
 
-int valEjeX = 0;          // Lectura ADC filtrada del eje X (0..4095)
-int valEjeY = 0;          // Lectura ADC filtrada del eje Y (0..4095)
+int valEjeX = 0;          // Lectura cruda instantánea del eje X (0..4095)
+int valEjeY = 0;          // Lectura cruda instantánea del eje Y (0..4095)
 
 // Dirección MAC del Esclavo (Broadcast por defecto; sustituible por la MAC real del ESP-32D)
 uint8_t macEsclavo[] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
 // ============================================================================
-// 2. TRAMAS DE COMUNICACIÓN ESP-NOW EN DOS COLUMNAS AISLADAS
+// 2. TRAMAS DE COMUNICACIÓN ESP-NOW (SINCRONIZADAS CON EL ESCLAVO)
 // ============================================================================
-#define PACKET_MAGIC_CTRL 0xA55A // Cabecera fija Maestro -> Esclavo
-#define PACKET_MAGIC_ECHO 0x5AA5 // Cabecera fija Esclavo -> Maestro
-#define ID_COL_DIRECCION  0x01   // ID exclusivo Columna 1: Dirección (Steering)
-#define ID_COL_TRACCION   0x02   // ID exclusivo Columna 2: Tracción (Powertrain)
-
-// Columna 1: Información exclusiva de DIRECCIÓN (Steering - Eje X - GPIO 35)
-struct __attribute__((packed)) ColumnaDireccion {
-  uint8_t id;       // Siempre ID_COL_DIRECCION (0x01)
-  int16_t consigna; // Consigna dirección (-512..512, centro 0)
-};
-
-// Columna 2: Información exclusiva de TRACCIÓN (Powertrain - Eje Y - GPIO 34)
-struct __attribute__((packed)) ColumnaTraccion {
-  uint8_t id;       // Siempre ID_COL_TRACCION (0x02)
-  int16_t consigna; // Consigna tracción (-512..512, centro 0)
-};
-
-// Trama Maestro -> Esclavo (15 bytes)
+// Trama enviada desde el Maestro (Joysticks) hacia el Esclavo (Coche RC)
 struct __attribute__((packed)) JoystickPacket {
-  uint16_t         magic;     // PACKET_MAGIC_CTRL
-  uint16_t         seq;       // Número de secuencia
-  ColumnaDireccion direccion; // Columna 1 (solo Dirección)
-  ColumnaTraccion  traccion;  // Columna 2 (solo Tracción)
-  uint32_t         timestamp; // Marca de tiempo del maestro (ms)
-  uint8_t          checksum;  // XOR de los bytes previos
+  int16_t  ejeX;      // Valor mapeado eje X (-512..512, centro en 0)
+  int16_t  ejeY;      // Valor mapeado eje Y (-512..512, centro en 0)
+  uint32_t timestamp; // Marca de tiempo del maestro en milisegundos
 };
 
-// Trama de eco Esclavo -> Maestro (17 bytes)
+// Trama de eco devuelta por el Esclavo para verificar en el Monitor Serie del Maestro
 struct __attribute__((packed)) SlaveEchoPacket {
-  uint16_t magic;       // PACKET_MAGIC_ECHO
-  uint16_t seq;         // Eco de secuencia
-  int16_t  dirConsigna; // Columna 1 recibida (Dirección)
-  int8_t   dirSteer;    // Dirección aplicada (-1 izq, 0 centro, +1 der)
-  uint8_t  pwmSteer;    // PWM aplicado a ENA del L298N (0..180)
-  int16_t  pwrConsigna; // Columna 2 recibida (Tracción)
-  int16_t  pulsoEsc;    // Pulso PWM aplicado al ESC (us)
-  uint32_t timestamp;   // Eco del timestamp del maestro para RTT (ms)
-  uint8_t  checksum;    // XOR de los bytes previos
+  int16_t  ejeX;      // Eje X recibido por el esclavo (-512..512)
+  int16_t  ejeY;      // Eje Y recibido por el esclavo (-512..512)
+  int16_t  pulsoEsc;  // Pulso PWM aplicado al ESC (us)
+  int8_t   dirSteer;  // Dirección aplicada (-1 izq, 0 centro, +1 der)
+  uint8_t  pwmSteer;  // PWM aplicado a ENA del L298N (0..180)
+  uint32_t timestamp; // Eco del timestamp del maestro para medir RTT (ms)
 };
-
-// Calcula checksum XOR de todos los bytes previos al campo checksum
-uint8_t calcularChecksum(const uint8_t *datos, size_t lenSinChecksum) {
-  uint8_t cs = 0;
-  for (size_t i = 0; i < lenSinChecksum; i++) {
-    cs ^= datos[i];
-  }
-  return cs;
-}
 
 // Variables de estado de comunicación y temporización
 JoystickPacket  datosSalida;
@@ -88,7 +55,6 @@ volatile bool     hayEcoNuevo         = false;
 bool              ecoRecibidoAlgunaVez = false;
 volatile uint32_t ultimoRttMs         = 0;
 
-uint16_t seqEnvio      = 0;
 uint32_t ultimoEnvioMs = 0;
 uint32_t ultimoLogMs   = 0;
 portMUX_TYPE muxEco    = portMUX_INITIALIZER_UNLOCKED;
@@ -100,13 +66,8 @@ portMUX_TYPE muxEco    = portMUX_INITIALIZER_UNLOCKED;
 int centroX = 2048;         // Centro calibrado del Joystick 1 (Eje X)
 int centroY = 2048;         // Centro calibrado del Joystick 2 (Eje Y)
 
-// Descarga el condensador S&H del multiplexor ADC1 al cambiar de canal y toma mediana de 5 muestras
+// Lee 5 muestras rápidas y devuelve la mediana para eliminar picos espurios del ADC sin latencia
 int leerMedianaADC(int pin) {
-  (void)analogRead(pin);
-  delayMicroseconds(100);
-  (void)analogRead(pin);
-  delayMicroseconds(100);
-
   int muestras[5];
   for (int i = 0; i < 5; i++) {
     muestras[i] = analogRead(pin);
@@ -133,20 +94,6 @@ int centrarEje(int valor, int centro) {
     return constrain(map(valor, centro + ZONA_MUERTA_JOY, 4095, 0, 512), 0, 512);
   }
   return constrain(map(valor, 0, centro - ZONA_MUERTA_JOY, -512, 0), -512, 0);
-}
-
-// Lee y empaqueta exclusivamente la Columna 1 (Dirección - GPIO 35)
-void actualizarColumnaDireccion() {
-  valEjeX = leerMedianaADC(xPin);
-  datosSalida.direccion.id       = ID_COL_DIRECCION;
-  datosSalida.direccion.consigna = (int16_t)centrarEje(valEjeX, centroX);
-}
-
-// Lee y empaqueta exclusivamente la Columna 2 (Tracción - GPIO 34)
-void actualizarColumnaTraccion() {
-  valEjeY = leerMedianaADC(yPin);
-  datosSalida.traccion.id       = ID_COL_TRACCION;
-  datosSalida.traccion.consigna = (int16_t)centrarEje(valEjeY, centroY);
 }
 
 // Promedia 20 lecturas filtradas en reposo al arrancar para fijar el punto neutro real de ambos joysticks
@@ -206,19 +153,12 @@ void onDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
 }
 #endif
 
-// Callback ejecutado al recibir y validar la trama de eco desde el Esclavo
+// Callback ejecutado al recibir la trama de eco desde el Esclavo
 #if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
 void onDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingData, int len) {
   if (len == sizeof(SlaveEchoPacket)) {
-    SlaveEchoPacket tmp;
-    memcpy(&tmp, incomingData, sizeof(SlaveEchoPacket));
-    if (tmp.magic != PACKET_MAGIC_ECHO ||
-        tmp.checksum != calcularChecksum((const uint8_t *)&tmp, sizeof(SlaveEchoPacket) - 1)) {
-      return;
-    }
-
     portENTER_CRITICAL_ISR(&muxEco);
-    ecoEsclavo = tmp;
+    memcpy(&ecoEsclavo, incomingData, sizeof(SlaveEchoPacket));
     if (!esclavoUnicastListo && recv_info != nullptr) {
       memcpy(macEsclavoReal, recv_info->src_addr, 6);
       macEsclavoConocida = true;
@@ -231,15 +171,8 @@ void onDataRecv(const esp_now_recv_info_t *recv_info, const uint8_t *incomingDat
 #else
 void onDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
   if (len == sizeof(SlaveEchoPacket)) {
-    SlaveEchoPacket tmp;
-    memcpy(&tmp, incomingData, sizeof(SlaveEchoPacket));
-    if (tmp.magic != PACKET_MAGIC_ECHO ||
-        tmp.checksum != calcularChecksum((const uint8_t *)&tmp, sizeof(SlaveEchoPacket) - 1)) {
-      return;
-    }
-
     portENTER_CRITICAL_ISR(&muxEco);
-    ecoEsclavo = tmp;
+    memcpy(&ecoEsclavo, incomingData, sizeof(SlaveEchoPacket));
     if (!esclavoUnicastListo && mac_addr != nullptr) {
       memcpy(macEsclavoReal, mac_addr, 6);
       macEsclavoConocida = true;
@@ -256,11 +189,6 @@ void onDataRecv(const uint8_t *mac_addr, const uint8_t *incomingData, int len) {
 // ============================================================================
 void setup() {
   Serial.begin(115200); // Inicialización de la comunicación serie a 115200 bps
-
-  // Configuración explícita de resolución y atenuación por pin en ADC1
-  analogReadResolution(12);
-  analogSetPinAttenuation(xPin, ADC_11db);
-  analogSetPinAttenuation(yPin, ADC_11db);
 
   // Inicialización de WiFi en modo estación (sin ahorro energético) y ESP-NOW (Maestro)
   WiFi.mode(WIFI_STA);
@@ -284,7 +212,7 @@ void setup() {
     if (esp_now_add_peer(&peerInfo) != ESP_OK) {
       Serial.println("[ERROR] No se pudo registrar el peer Esclavo");
     } else {
-      Serial.println("[OK] ESP-NOW Maestro listo enviando en 2 columnas aisladas.");
+      Serial.println("[OK] ESP-NOW Maestro listo enviando señal digital.");
     }
   }
 
@@ -292,7 +220,7 @@ void setup() {
 }
 
 // ============================================================================
-// 6. BUCLE PRINCIPAL (LECTURA EN 2 COLUMNAS, ENVÍO Y MONITOR SERIE)
+// 6. BUCLE PRINCIPAL (LECTURA INSTANTÁNEA, ENVÍO Y MONITOR SERIE)
 // ============================================================================
 void loop() {
   uint32_t ahora = millis();
@@ -318,33 +246,32 @@ void loop() {
     }
   }
 
-  // Lectura aislada de ambas columnas y envío continuo ESP-NOW cada 10 ms (100 Hz)
+  // Lectura filtrada por mediana rápida y envío continuo ESP-NOW cada 10 ms (100 Hz)
   if (ahora - ultimoEnvioMs >= 10) {
     ultimoEnvioMs = ahora;
 
-    actualizarColumnaDireccion();
-    actualizarColumnaTraccion();
+    valEjeX = leerMedianaADC(xPin); // Lectura filtrada eje X (GPIO 35 -> Dirección)
+    valEjeY = leerMedianaADC(yPin); // Lectura filtrada eje Y (GPIO 34 -> Motor)
 
-    datosSalida.magic     = PACKET_MAGIC_CTRL;
-    datosSalida.seq       = ++seqEnvio;
+    datosSalida.ejeX      = (int16_t)centrarEje(valEjeX, centroX);
+    datosSalida.ejeY      = (int16_t)centrarEje(valEjeY, centroY);
     datosSalida.timestamp = ahora;
-    datosSalida.checksum  = calcularChecksum((const uint8_t *)&datosSalida, sizeof(datosSalida) - 1);
 
     const uint8_t *destino = esclavoUnicastListo ? macEsclavoReal : macEsclavo;
     esp_now_send(destino, (const uint8_t *)&datosSalida, sizeof(datosSalida));
   }
 
-  // Impresión periódica por Monitor Serie cada 200 ms en 2 columnas independientes
+  // Impresión periódica por Monitor Serie cada 200 ms (crudos, enviados y eco completo del esclavo)
   if (ahora - ultimoLogMs >= 200) {
     ultimoLogMs = ahora;
-    Serial.print("[DIR] RAW35:");
+    Serial.print("RAW X(35):");
     Serial.print(valEjeX);
-    Serial.print(" TX:");
-    Serial.print(datosSalida.direccion.consigna);
-    Serial.print(" || [PWR] RAW34:");
+    Serial.print(" Y(34):");
     Serial.print(valEjeY);
-    Serial.print(" TX:");
-    Serial.print(datosSalida.traccion.consigna);
+    Serial.print(" | TX X:");
+    Serial.print(datosSalida.ejeX); // Valor enviado (-512..512)
+    Serial.print(" Y:");
+    Serial.print(datosSalida.ejeY); // Valor enviado (-512..512)
 
     if (ecoRecibidoAlgunaVez) {
       SlaveEchoPacket ecoCopia;
@@ -354,17 +281,17 @@ void loop() {
       rttCopia = ultimoRttMs;
       portEXIT_CRITICAL(&muxEco);
 
-      Serial.print(" | ECO [DIR]:");
-      Serial.print(ecoCopia.dirConsigna);
-      Serial.print(" Dir:");
+      Serial.print(" | ECO RX X:");
+      Serial.print(ecoCopia.ejeX);
+      Serial.print(" Y:");
+      Serial.print(ecoCopia.ejeY);
+      Serial.print(" ESC:");
+      Serial.print(ecoCopia.pulsoEsc);
+      Serial.print("us Dir:");
       Serial.print(ecoCopia.dirSteer);
       Serial.print("(");
       Serial.print(ecoCopia.pwmSteer);
-      Serial.print(") [PWR]:");
-      Serial.print(ecoCopia.pwrConsigna);
-      Serial.print(" ESC:");
-      Serial.print(ecoCopia.pulsoEsc);
-      Serial.print("us RTT:");
+      Serial.print(") RTT:");
       Serial.print(rttCopia);
       Serial.println("ms");
     } else {
